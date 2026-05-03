@@ -557,6 +557,88 @@ export default function App() {
     }
   }
 
+  const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
+
+  // Map structured error responses from /api/chat to user-friendly copy that
+  // matches the kind of failure (TPM/RPM/RPH/payload/auth/server/timeout).
+  const friendlyMessageForError = ({ errorKind, retryAfter, message }) => {
+    if (typeof message === 'string' && message) return message
+    const secs = Math.max(1, Math.ceil(retryAfter || 0))
+    switch (errorKind) {
+      case 'tpm':
+        return retryAfter
+          ? `The AI's per-minute token budget is full. I'll be ready in about ${secs}s — try again in a moment.`
+          : `Your context is larger than the model's per-minute token budget. Try a shorter follow-up, or click "New Chat" to reset history.`
+      case 'rpm':
+      case 'local_rpm':
+        return retryAfter
+          ? `Sending too quickly — try again in about ${secs}s.`
+          : `Sending too quickly — try again in a few seconds.`
+      case 'rph':
+        return `The AI's hourly request limit was reached. Try again in about ${Math.max(1, Math.ceil(secs / 60))} minute(s), or open a new chat to reset.`
+      case 'rpd':
+        return `The AI's daily request limit was reached. Try again tomorrow.`
+      case 'payload':
+        return `Your data profile is too large for a single request. Try selecting fewer sheets or asking a more focused question.`
+      case 'auth':
+        return `The AI service rejected the API key. Please check your configuration.`
+      case 'invalid':
+        return `The AI request was rejected (likely an invalid model name). Check GROQ_MODEL.`
+      case 'server':
+        return `The AI service is temporarily unavailable. Please try again in a moment.`
+      case 'timeout':
+        return `The AI took too long to respond. Please try again.`
+      default:
+        return `The AI service had a hiccup. Please try again.`
+    }
+  }
+
+  // Performs a single POST to /api/chat. Surfaces structured errors instead of
+  // throwing so the caller can decide whether to auto-retry.
+  const callChatApi = async (bodyStr) => {
+    const resp = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bodyStr,
+      cache: 'no-store'
+    })
+    const requestId = resp.headers.get('x-request-id') || ''
+    const headerRetry = parseFloat(resp.headers.get('retry-after') || '')
+    let data = null
+    try {
+      data = await resp.json()
+    } catch {
+      return { ok: false, status: resp.status, requestId, errorKind: 'invalid_response', retryAfter: 0, retryable: false, data: null }
+    }
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        requestId,
+        errorKind: data?.errorKind || (resp.status === 429 ? 'rpm' : 'other'),
+        retryAfter: data?.retryAfter ?? (Number.isFinite(headerRetry) ? headerRetry : 0),
+        retryable: data?.retryable ?? (resp.status === 429 || resp.status >= 500),
+        message: data?.message || data?.error,
+        data
+      }
+    }
+    if (data && typeof data === 'object' && data.errorKind) {
+      // 200 OK but the server gracefully reports an upstream failure.
+      return {
+        ok: true,
+        graceful: true,
+        status: resp.status,
+        requestId,
+        errorKind: data.errorKind,
+        retryAfter: data.retryAfter ?? 0,
+        retryable: !!data.retryable,
+        message: data.answer || data.message,
+        data
+      }
+    }
+    return { ok: true, status: resp.status, requestId, data }
+  }
+
   const sendMessage = async (text) => {
     if (sending) return
     const userMsg = { role: 'user', content: text }
@@ -618,34 +700,44 @@ export default function App() {
         },
         sessionId: activeSessionId || 'session-' + Date.now()
       })
-      const resp = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: bodyStr,
-        cache: 'no-store'
-      })
-      
-      if (!resp.ok) {
-        const requestId = resp.headers.get('x-request-id') || ''
-        const raw = await resp.text().catch(() => '')
-        let errorData = {}
-        try { errorData = raw ? JSON.parse(raw) : {} } catch { errorData = {} }
-        const apiMsg = errorData?.error || errorData?.message
-        const suffix = requestId ? ` (requestId: ${requestId})` : ''
-        throw new Error(apiMsg ? `${apiMsg}${suffix}` : `HTTP ${resp.status}: ${resp.statusText}${suffix}`)
-      }
-      
-      let data
-      try {
-        data = await resp.json()
-      } catch {
-        const requestId = resp.headers.get('x-request-id') || ''
-        const suffix = requestId ? ` (requestId: ${requestId})` : ''
-        throw new Error(`Invalid JSON from server${suffix}`)
+
+      // First attempt + at most one auto-retry when the server reports a
+      // transient, retryable error (TPM cooldown, RPM, brief 5xx, timeout).
+      let result = await callChatApi(bodyStr)
+      const TRANSIENT_KINDS = new Set(['tpm', 'rpm', 'local_rpm', 'server', 'timeout'])
+      const shouldAutoRetry =
+        ((!result.ok && result.retryable) || (result.ok && result.graceful && result.retryable)) &&
+        TRANSIENT_KINDS.has(result.errorKind) &&
+        (result.retryAfter || 0) <= 8
+      if (shouldAutoRetry) {
+        const waitMs = Math.min(8000, Math.max(800, (result.retryAfter || 1.5) * 1000) + Math.floor(Math.random() * 300))
+        setSendingMeta((m) => ({ ...(m || {}), retrying: true, retryInMs: waitMs }))
+        await sleep(waitMs)
+        result = await callChatApi(bodyStr)
       }
 
+      if (!result.ok) {
+        const friendly = friendlyMessageForError({
+          errorKind: result.errorKind,
+          retryAfter: result.retryAfter,
+          message: undefined
+        })
+        const suffix = result.requestId ? ` (requestId: ${result.requestId})` : ''
+        const errMsg = result.errorKind ? `${friendly}${suffix}` : (result.message || `HTTP ${result.status}`) + suffix
+        const err = new Error(errMsg)
+        err.errorKind = result.errorKind
+        err.retryAfter = result.retryAfter
+        throw err
+      }
+
+      let data = result.data
+
+      // Skip chart derivation entirely for graceful error responses — the
+      // friendly error text is the whole message.
+      const isErrorResponse = !!data?.errorKind
+
       // Enforce "charts must come from real computed data", never model-invented numbers.
-      if (!aggregationResult) {
+      if (!isErrorResponse && !aggregationResult) {
         const fromProfile = deriveChartFromProfileCtx(profileCtx, route)
         if (fromProfile) {
           Object.assign(data, fromProfile)
@@ -660,7 +752,7 @@ export default function App() {
       }
 
       // Client-side chart override: prefer real aggregation data over AI-generated
-      const fromAgg = deriveChartFromAgg(aggregationResult)
+      const fromAgg = !isErrorResponse ? deriveChartFromAgg(aggregationResult) : null
       if (fromAgg) {
         // If AI didn't produce good chart data OR aggregation has more accurate data, use aggregation
         const aiHasData = Array.isArray(data.chartData) && data.chartData.length >= 2
@@ -712,21 +804,41 @@ export default function App() {
       }
     } catch (e) {
       console.error('Chat error:', e)
-      let errorMessage = 'Connection error. Please try again.'
-      
-      if (e.message.includes('Failed to fetch') || e.message.includes('NetworkError')) {
+      let errorMessage
+      let errorKind = e.errorKind
+      let retryAfter = e.retryAfter
+
+      if (errorKind) {
+        errorMessage = friendlyMessageForError({ errorKind, retryAfter })
+      } else if (e.message?.includes('Failed to fetch') || e.message?.includes('NetworkError')) {
         errorMessage = 'Network error. Please check your connection and try again.'
-      } else if (e.message.includes('timeout') || e.message.includes('ETIMEDOUT')) {
+        errorKind = 'network'
+      } else if (e.message?.includes('timeout') || e.message?.includes('ETIMEDOUT')) {
         errorMessage = 'Request timed out. Please try again.'
-      } else if (e.message.includes('429') || e.message.includes('rate limit')) {
-        errorMessage = 'Rate limit exceeded. Please wait a moment and try again.'
-      } else if (e.message.includes('401') || e.message.includes('authentication')) {
+        errorKind = 'timeout'
+      } else if (e.message?.includes('429') || e.message?.toLowerCase?.().includes('rate limit')) {
+        errorMessage = 'Sending too quickly — please wait a moment and try again.'
+        errorKind = 'rpm'
+      } else if (e.message?.includes('401') || e.message?.includes('authentication')) {
         errorMessage = 'Authentication failed. Please check your API configuration.'
-      } else if (e.message.includes('500') || e.message.includes('502') || e.message.includes('503')) {
+        errorKind = 'auth'
+      } else if (e.message?.includes('500') || e.message?.includes('502') || e.message?.includes('503')) {
         errorMessage = 'Service temporarily unavailable. Please try again.'
+        errorKind = 'server'
+      } else {
+        errorMessage = 'Connection error. Please try again.'
+        errorKind = 'other'
       }
-      
-      setMessages(prev => [...prev, { role: 'assistant', answer: errorMessage, chartType: 'none', chartData: [], suggestions: [] }])
+
+      setMessages(prev => [...prev, {
+        role: 'assistant',
+        answer: errorMessage,
+        chartType: 'none',
+        chartData: [],
+        suggestions: [],
+        errorKind,
+        retryAfter
+      }])
     } finally {
       setSending(false)
       setSendingMeta(null)
@@ -1111,6 +1223,11 @@ function ChatScreen({ selectedNames, messages, sending, sendingMeta, uploading, 
 
   useEffect(() => {
     if (!sending) { setLoadingStatus(''); return }
+    if (sendingMeta?.retrying) {
+      const secs = Math.max(1, Math.ceil((sendingMeta.retryInMs || 0) / 1000))
+      setLoadingStatus(`Hit a brief rate limit — retrying in ~${secs}s…`)
+      return
+    }
     const colHint = (sendingMeta?.mentionedColumns || []).slice(0, 2).join(', ')
     const intent = sendingMeta?.intent || 'general'
     const base = [
@@ -1217,9 +1334,28 @@ function ChatScreen({ selectedNames, messages, sending, sendingMeta, uploading, 
               <span>{uploadingStatus || 'Uploading…'}</span>
             </div>
           )}
-          {messages.map((m, i) => (
-            <MessageItem key={i} message={m} onSuggestion={onSend} isLast={i === messages.length - 1 && !sending} />
-          ))}
+          {messages.map((m, i) => {
+            const isLast = i === messages.length - 1 && !sending
+            // Find the most recent user message before this one to power "Retry".
+            let lastUserText = ''
+            if (isLast && m.role === 'assistant' && m.errorKind) {
+              for (let k = i - 1; k >= 0; k--) {
+                if (messages[k]?.role === 'user' && typeof messages[k].content === 'string') {
+                  lastUserText = messages[k].content
+                  break
+                }
+              }
+            }
+            return (
+              <MessageItem
+                key={i}
+                message={m}
+                onSuggestion={onSend}
+                isLast={isLast}
+                onRetry={lastUserText ? () => onSend(lastUserText) : null}
+              />
+            )
+          })}
           {sending && <TypingIndicator status={loadingStatus} />}
           <div ref={messagesEndRef} />
         </div>
@@ -1274,7 +1410,7 @@ function ChatScreen({ selectedNames, messages, sending, sendingMeta, uploading, 
   )
 }
 
-function MessageItem({ message, onSuggestion, isLast }) {
+function MessageItem({ message, onSuggestion, isLast, onRetry }) {
   if (message.role === 'user') {
     if (message.kind === 'file') {
       return (
@@ -1299,12 +1435,33 @@ function MessageItem({ message, onSuggestion, isLast }) {
       </div>
     )
   }
+  const isError = !!message.errorKind
   return (
     <div className="flex gap-3.5 mb-8">
       <div className="flex-1 min-w-0 pt-0.5">
-        <div className="text-gray-900 text-[15.5px] leading-[1.7] whitespace-pre-wrap">{message.answer}</div>
-        {message.chartType && message.chartType !== 'none' && <ChartRenderer message={message} />}
-        {isLast && Array.isArray(message.suggestions) && message.suggestions.length > 0 && message.showSuggestions !== false && (
+        <div className={`text-[15.5px] leading-[1.7] whitespace-pre-wrap ${isError ? 'text-[#7a3f00]' : 'text-gray-900'}`}>
+          {isError ? (
+            <div className="flex items-start gap-3 px-4 py-3 rounded-lg" style={{ background: '#fff7ed', border: '1px solid rgba(234,88,12,0.25)' }}>
+              <span className="mt-1 w-2 h-2 rounded-full flex-shrink-0" style={{ background: '#ea580c' }} />
+              <div className="flex-1">
+                <div>{message.answer}</div>
+                {isLast && onRetry && (
+                  <button
+                    onClick={onRetry}
+                    className="mt-2 inline-flex items-center gap-1.5 text-[13px] font-medium px-3 py-1.5 rounded-md transition-all hover:bg-orange-100 active:scale-[0.99]"
+                    style={{ color: '#ea580c', border: '1px solid rgba(234,88,12,0.35)' }}
+                  >
+                    <RotateCcw size={13} /> Try again
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            message.answer
+          )}
+        </div>
+        {!isError && message.chartType && message.chartType !== 'none' && <ChartRenderer message={message} />}
+        {isLast && !isError && Array.isArray(message.suggestions) && message.suggestions.length > 0 && message.showSuggestions !== false && (
           <SuggestionChips suggestions={message.suggestions} onPick={onSuggestion} />
         )}
       </div>

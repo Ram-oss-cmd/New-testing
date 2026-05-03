@@ -107,6 +107,107 @@ function checkRate(ip) {
   return { allowed: true, count: ent.count, retryAfter: 0 }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
+
+function parseRetryAfterMs(err) {
+  if (!err) return 0
+  const headers = err.headers || err.response?.headers || null
+  let header = null
+  if (headers) {
+    if (typeof headers.get === 'function') header = headers.get('retry-after') || headers.get('Retry-After')
+    else header = headers['retry-after'] || headers['Retry-After']
+  }
+  if (header != null) {
+    const n = parseFloat(header)
+    if (Number.isFinite(n) && n >= 0) return Math.min(60000, n * 1000)
+    const date = Date.parse(header)
+    if (!Number.isNaN(date)) return Math.max(0, Math.min(60000, date - Date.now()))
+  }
+  const rawMsg = String(
+    err.message || err.error?.message || err.response?.data?.error?.message || ''
+  )
+  const m = rawMsg.match(/try again in\s+(?:(\d+)m)?\s*(\d+(?:\.\d+)?)\s*s/i)
+  if (m) {
+    const minutes = m[1] ? parseInt(m[1], 10) : 0
+    const seconds = parseFloat(m[2])
+    return Math.max(0, Math.min(60000, (minutes * 60 + seconds) * 1000))
+  }
+  return 0
+}
+
+// Classify upstream AI errors so the rest of the pipeline can react meaningfully
+// instead of falling back to a confusing "could you rephrase" message.
+function classifyAiError(err) {
+  const status = err?.status || err?.response?.status || null
+  const rawMsg = String(
+    err?.message || err?.error?.message || err?.response?.data?.error?.message || err
+  )
+  const lower = rawMsg.toLowerCase()
+  const retryAfterMs = parseRetryAfterMs(err)
+
+  if (status === 401 || lower.includes('invalid api key') || lower.includes('unauthorized')) {
+    return { kind: 'auth', retryAfterMs: 0, message: rawMsg, status }
+  }
+  if (status === 400) {
+    return { kind: 'invalid', retryAfterMs: 0, message: rawMsg, status }
+  }
+  // 413 = single request larger than the model's per-minute budget. Same fix
+  // either way: shrink the payload and retry. Treat TPM hits the same.
+  const isTpmText = lower.includes('tokens per minute') || lower.includes(' tpm')
+  if (status === 413 || lower.includes('request too large') || lower.includes('please reduce your message size')) {
+    return { kind: isTpmText ? 'tpm' : 'payload', retryAfterMs, message: rawMsg, status }
+  }
+  if (status === 429 || lower.includes('rate_limit') || lower.includes('rate limit')) {
+    let kind = 'rpm'
+    if (lower.includes('per day') || lower.includes('rpd') || lower.includes('per-day')) kind = 'rpd'
+    else if (lower.includes('per hour') || lower.includes('rph')) kind = 'rph'
+    else if (isTpmText) kind = 'tpm'
+    return { kind, retryAfterMs, message: rawMsg, status }
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504) {
+    return { kind: 'server', retryAfterMs: retryAfterMs || 1500, message: rawMsg, status }
+  }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    err?.code === 'ETIMEDOUT' ||
+    err?.name === 'AbortError'
+  ) {
+    return { kind: 'timeout', retryAfterMs: retryAfterMs || 1500, message: rawMsg, status }
+  }
+  return { kind: 'other', retryAfterMs, message: rawMsg, status }
+}
+
+function userMessageForKind(kind, retryAfterMs) {
+  const secs = Math.max(1, Math.ceil((retryAfterMs || 0) / 1000))
+  switch (kind) {
+    case 'tpm':
+      return retryAfterMs > 0
+        ? `The AI's per-minute token budget is full. I'll be ready in about ${secs}s — try again in a moment.`
+        : `Your context is larger than the model's per-minute token budget. Try a shorter follow-up, or click "New Chat" to reset history.`
+    case 'rpm':
+      return retryAfterMs > 0
+        ? `Sending too quickly — try again in about ${secs}s.`
+        : `Sending too quickly — try again in a few seconds.`
+    case 'rph':
+      return `The AI's hourly request limit was reached. Try again in about ${Math.max(1, Math.ceil(secs / 60))} minute(s), or open a new chat to reset.`
+    case 'rpd':
+      return `The AI's daily request limit was reached. Try again tomorrow, or check your provider plan.`
+    case 'payload':
+      return `Your data profile is too large for a single request. Try selecting fewer sheets or asking a more focused question.`
+    case 'auth':
+      return `The AI service rejected the API key. Please verify GROQ_API_KEY on the server.`
+    case 'invalid':
+      return `The AI request was rejected (likely an invalid model name). Check GROQ_MODEL — try \`llama-3.1-8b-instant\`.`
+    case 'server':
+      return `The AI service is temporarily unavailable. Please try again in a moment.`
+    case 'timeout':
+      return `The AI took too long to respond. Please try again.`
+    default:
+      return `The AI service had a hiccup. Please try again.`
+  }
+}
+
 const FALLBACK = {
   answer: "I had trouble processing that. Could you rephrase your question?",
   chartType: 'none', chartTitle: '', chartData: [],
@@ -236,7 +337,70 @@ function compactContext(context) {
   return smaller
 }
 
+// Strip almost everything: keep just sheet shape + column names/types so the
+// model still knows what data exists. Used as a last-resort retry when the
+// upstream provider rejects requests for being too large.
+function ultraCompactContext(context) {
+  if (!context || typeof context !== 'object') return context
+  const out = {}
+  if (Array.isArray(context.sheets)) {
+    out.sheets = context.sheets.slice(0, 1).map((sheet) => ({
+      name: sheet?.name,
+      rowCount: sheet?.rowCount,
+      columnCount: sheet?.columnCount,
+      columns: Array.isArray(sheet?.columns)
+        ? sheet.columns.slice(0, 10).map((c) => ({ name: c?.name, type: c?.type }))
+        : []
+    }))
+  }
+  if (context.aggregationResult?.data && Array.isArray(context.aggregationResult.data)) {
+    out.aggregationResult = {
+      kind: context.aggregationResult.kind,
+      groupBy: context.aggregationResult.groupBy,
+      metric: context.aggregationResult.metric,
+      agg: context.aggregationResult.agg,
+      data: context.aggregationResult.data.slice(0, 12)
+    }
+  }
+  return out
+}
+
+function contextForLevel(rawContext, level) {
+  if (!rawContext) return rawContext
+  if (level <= 0) return compactContext(rawContext)
+  if (level === 1) {
+    const c = compactContext(rawContext)
+    if (Array.isArray(c.sheets)) {
+      c.sheets = c.sheets.slice(0, 1).map((s) => ({
+        ...s,
+        columns: Array.isArray(s.columns) ? s.columns.slice(0, 8) : [],
+        groupSummaries: Array.isArray(s.groupSummaries)
+          ? s.groupSummaries.slice(0, 1).map((g) => ({
+              ...g,
+              data: Array.isArray(g.data) ? g.data.slice(0, 6) : []
+            }))
+          : []
+      }))
+    }
+    delete c.sampleRows
+    return c
+  }
+  return ultraCompactContext(rawContext)
+}
+
 function buildMessages(system, conversationHistory, userMessage, mode = 'normal') {
+  if (mode === 'ultra') {
+    const last = (conversationHistory || []).slice(-2).map((m) => ({
+      role: m.role,
+      content: String(m.content || '').slice(0, m.role === 'user' ? 220 : 160)
+    }))
+    const ultraSystem = `${system}\n\nULTRA-COMPACT MODE: Keep answer to one short sentence. Prefer chartType="none" unless an aggregationResult is provided.`
+    return [
+      { role: 'system', content: ultraSystem },
+      ...last,
+      { role: 'user', content: String(userMessage || '').slice(0, 400) }
+    ]
+  }
   if (mode === 'compact') {
     const compressed = compressHistory(conversationHistory, 2, 3)
     const compactSystem = `${system}\n\nCOMPACT MODE: Keep answer brief. Prefer no chart unless explicitly requested.`
@@ -371,9 +535,16 @@ export async function POST(request) {
   fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run1',hypothesisId:'H2',location:'app/api/chat/route.js:POST:rate',message:'Local rate-limit decision',data:{requestId,allowed:rate.allowed,count:rate.count,retryAfterMs:rate.retryAfter},timestamp:Date.now()})}).catch(()=>{});
   // #endregion
   if (!rate.allowed) {
+    const retrySecs = Math.max(1, Math.ceil(rate.retryAfter / 1000))
     return json(
-      { error: 'Rate limit exceeded' },
-      { status: 429, requestId, headers: { 'Retry-After': String(Math.ceil(rate.retryAfter / 1000)) } }
+      {
+        error: 'Rate limit exceeded',
+        errorKind: 'local_rpm',
+        retryAfter: retrySecs,
+        retryable: true,
+        message: `You're sending messages a bit too quickly — try again in about ${retrySecs}s.`
+      },
+      { status: 429, requestId, headers: { 'Retry-After': String(retrySecs) } }
     )
   }
   let body
@@ -422,165 +593,159 @@ export async function POST(request) {
     return json({ ...FALLBACK, answer }, { requestId })
   }
 
-  let context = null
+  let rawContext = null
   if (tier === 'PROFILE_ONLY' || tier === 'AGGREGATED' || tier === 'SAMPLE_NEEDED') {
-    context = dc.profile || null
+    rawContext = dc.profile || null
     if (tier === 'AGGREGATED' && dc.aggregationResult) {
-      context = { ...(context || {}), aggregationResult: dc.aggregationResult }
+      rawContext = { ...(rawContext || {}), aggregationResult: dc.aggregationResult }
     }
     if (tier === 'SAMPLE_NEEDED' && Array.isArray(dc.sampleRows) && dc.sampleRows.length > 0) {
-      context = { ...(context || {}), sampleRows: dc.sampleRows.slice(0, 30) }
+      rawContext = { ...(rawContext || {}), sampleRows: dc.sampleRows.slice(0, 30) }
     }
   }
-  context = compactContext(context)
 
-  const system = buildSystemPrompt(tier, context, isSummaryRequest, intent, isExplainRequest)
-  let mode = 'normal'
-  let messages = buildMessages(system, conversationHistory, normalizedUserMessage, mode)
-
-  const totalChars = messages.reduce((s,m) => s + (m.content?.length || 0), 0)
-  const estTokens = Math.ceil(totalChars / 3.5)
-  // Preempt provider TPM hard limit (6000 for current tier/model) to avoid guaranteed 413s.
-  if (estTokens > 5200) {
-    mode = 'compact'
-    messages = buildMessages(system, conversationHistory, userMessage, mode)
-  }
-  // #region agent log
-  fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run3',hypothesisId:'H8',location:'app/api/chat/route.js:POST:pre-groq',message:'Prepared request payload for Groq',data:{requestId,tier,intent,estTokens,mode,historyCount:Math.max(0,messages.length-2),userMessageLength:userMessage.length,model:DEFAULT_GROQ_MODEL},timestamp:Date.now()})}).catch(()=>{});
-  // #endregion
-  if (estTokens > 25000) {
+  const groq = getGroqClient()
+  if (!groq) {
+    console.error(`[${requestId}] Missing/invalid GROQ_API_KEY`)
     return json(
-      { ...FALLBACK, answer: "Context too large. Please reset and ask a more specific question." },
+      {
+        ...FALLBACK,
+        answer: 'AI is not configured on the server. Please set GROQ_API_KEY and restart.',
+        errorKind: 'auth',
+        retryable: false
+      },
       { requestId }
     )
   }
 
-  try {
-    const groq = getGroqClient()
-    if (!groq) {
-      console.error(`[${requestId}] Missing/invalid GROQ_API_KEY`)
-      return json(
-        { ...FALLBACK, answer: 'AI is not configured on the server. Please set GROQ_API_KEY and restart.' },
-        { requestId }
-      )
-    }
-    const completion = await groq.chat.completions.create({
-      model: DEFAULT_GROQ_MODEL,
-      messages,
-      temperature: 0.2,
-      max_tokens: isSummaryRequest || isExplainRequest ? 1000 : 500,
-      // Avoid hard-depending on response_format: some models/providers reject it.
-    })
-    const content = completion.choices?.[0]?.message?.content || '{}'
-    const parsed = extractJsonObject(content)
-    let validated = validateResponse(parsed)
-    if (!parsed && String(content || '').trim()) {
-      validated = { ...validated, answer: toSafeAssistantAnswer(content) }
-    }
-    // #region agent log
-    fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run3',hypothesisId:'H9',location:'app/api/chat/route.js:POST:parse-normal',message:'Normal-path parse outcome',data:{requestId,hasParsedObject:Boolean(parsed),usedPlainTextFallback:!parsed&&String(content||'').trim().length>0,isFallbackAnswer:validated.answer===FALLBACK.answer,answerPreview:String(validated.answer||'').slice(0,80)},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
-    // #region agent log
-    fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run1',hypothesisId:'H4',location:'app/api/chat/route.js:POST:success',message:'Groq call succeeded',data:{requestId,contentLength:String(content).length,hasParsedObject:Boolean(parsed),chartType:validated.chartType},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
-    return json(validated, { requestId })
-  } catch (err) {
-    const msg = err?.message || String(err)
-    const status = err?.status || err?.response?.status
-    const code = err?.code || err?.error?.code
-    // #region agent log
-    fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run1',hypothesisId:'H5',location:'app/api/chat/route.js:POST:catch',message:'Groq call failed',data:{requestId,status:status||null,code:code||null,msg:String(msg).slice(0,240),contains429:String(msg).includes('429'),containsRateLimit:String(msg).toLowerCase().includes('rate_limit')},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
-    console.error(`[${requestId}] Groq error:`, { msg, status, code })
+  // Retry ladder: each step shrinks the payload so we can recover from
+  // upstream "request too large / TPM exceeded / TPM cumulative" errors and
+  // honor real 429 retry-after windows.
+  const ladder = [
+    { contextLevel: 0, mode: 'normal', maxTokens: isSummaryRequest || isExplainRequest ? 1000 : 500 },
+    { contextLevel: 1, mode: 'compact', maxTokens: 380 },
+    { contextLevel: 2, mode: 'ultra', maxTokens: 280 },
+    { contextLevel: 2, mode: 'ultra', maxTokens: 220 } // last hope: usually only reached after a wait for a true 429
+  ]
 
-    const lowerMsg = String(msg || '').toLowerCase()
-    const isPayloadTooLarge =
-      String(status) === '413' ||
-      lowerMsg.includes('request too large') ||
-      lowerMsg.includes('tokens per minute') ||
-      lowerMsg.includes('tpm') ||
-      lowerMsg.includes('requested')
+  // Pre-shrink if the normal payload is already too big for our 6k/min ceiling.
+  let startStep = 0
+  {
+    const ctx0 = contextForLevel(rawContext, 0)
+    const sys0 = buildSystemPrompt(tier, ctx0, isSummaryRequest, intent, isExplainRequest)
+    const msgs0 = buildMessages(sys0, conversationHistory, normalizedUserMessage, 'normal')
+    const totalChars0 = msgs0.reduce((s, m) => s + (m.content?.length || 0), 0)
+    if (Math.ceil(totalChars0 / 3.5) > 5200) startStep = 1
+    if (Math.ceil(totalChars0 / 3.5) > 7000) startStep = 2
+  }
 
-    // Retry once with a compact context when request is oversized.
-    if (isPayloadTooLarge) {
-      try {
-        mode = 'compact'
-        messages = buildMessages(system, conversationHistory, normalizedUserMessage, mode)
-        // #region agent log
-        fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'post-fix',hypothesisId:'H5',location:'app/api/chat/route.js:POST:compact-retry',message:'Retrying with compact context after oversized request',data:{requestId,mode,messageCount:messages.length,totalChars:messages.reduce((s,m)=>s+(m.content?.length||0),0)},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
-        const groq = getGroqClient()
-        const retry = await groq.chat.completions.create({
-          model: DEFAULT_GROQ_MODEL,
-          messages,
-          temperature: 0.2,
-          max_tokens: 350
-        })
-        const content = retry.choices?.[0]?.message?.content || '{}'
-        const parsed = extractJsonObject(content)
-        let validated = validateResponse(parsed)
-        if (!parsed && String(content || '').trim()) {
-          validated = { ...validated, answer: toSafeAssistantAnswer(content) }
-        }
-        // #region agent log
-        fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run3',hypothesisId:'H9',location:'app/api/chat/route.js:POST:parse-compact-retry',message:'Compact-retry parse outcome',data:{requestId,hasParsedObject:Boolean(parsed),usedPlainTextFallback:!parsed&&String(content||'').trim().length>0,isFallbackAnswer:validated.answer===FALLBACK.answer,answerPreview:String(validated.answer||'').slice(0,80)},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
-        return json(validated, { requestId })
-      } catch (retryErr) {
-        const retryMsg = retryErr?.message || String(retryErr)
-        // #region agent log
-        fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'post-fix',hypothesisId:'H5',location:'app/api/chat/route.js:POST:compact-retry-failed',message:'Compact retry failed',data:{requestId,msg:String(retryMsg).slice(0,240)},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
-        return json({
-          ...FALLBACK,
-          answer: "Your request context is too large for the current model limit. Try a shorter question, start a new chat, or reduce selected sheets."
-        }, { requestId })
-      }
-    }
-    
-    // Common "invalid request" causes (bad model name, unsupported params).
-    if (String(status) === '400' || msg.includes('400') || msg.toLowerCase().includes('invalid')) {
+  let lastClassified = null
+  let attemptedSteps = 0
+
+  for (let i = startStep; i < ladder.length; i++) {
+    attemptedSteps++
+    const step = ladder[i]
+    const ctx = contextForLevel(rawContext, step.contextLevel)
+    const stepSystem = buildSystemPrompt(tier, ctx, isSummaryRequest, intent, isExplainRequest)
+    const stepMessages = buildMessages(stepSystem, conversationHistory, normalizedUserMessage, step.mode)
+    const stepChars = stepMessages.reduce((s, m) => s + (m.content?.length || 0), 0)
+    const stepEstTokens = Math.ceil(stepChars / 3.5)
+
+    // Hard ceiling defense: if even ultra exceeds the model's window, bail
+    // before paying the round-trip.
+    if (stepEstTokens > 25000) {
       return json(
         {
           ...FALLBACK,
-          answer:
-            "The AI request was rejected (likely an invalid model name or unsupported request format). Check GROQ_MODEL (or use a known Groq model like llama-3.1-8b-instant)."
+          answer: 'Context too large. Please reset and ask a more specific question.',
+          errorKind: 'payload',
+          retryable: false
         },
         { requestId }
       )
     }
 
-    if (lowerMsg.includes('rate_limit') || lowerMsg.includes('429')) {
-      return json({
-        ...FALLBACK,
-        answer: "The AI provider rate limit was reached. Please try again in a few minutes."
-      }, { requestId })
+    // #region agent log
+    fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run3',hypothesisId:'H8',location:'app/api/chat/route.js:POST:pre-groq',message:'Prepared request payload for Groq',data:{requestId,tier,intent,attempt:i,mode:step.mode,contextLevel:step.contextLevel,estTokens:stepEstTokens,model:DEFAULT_GROQ_MODEL},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
+
+    try {
+      const completion = await groq.chat.completions.create({
+        model: DEFAULT_GROQ_MODEL,
+        messages: stepMessages,
+        temperature: 0.2,
+        max_tokens: step.maxTokens
+      })
+      const content = completion.choices?.[0]?.message?.content || '{}'
+      const parsed = extractJsonObject(content)
+      let validated = validateResponse(parsed)
+      if (!parsed && String(content || '').trim()) {
+        validated = { ...validated, answer: toSafeAssistantAnswer(content) }
+      }
+      // Surface degraded responses so the UI can show a subtle hint without
+      // breaking the chat.
+      if (i > startStep) {
+        validated = { ...validated, degraded: true, degradedMode: step.mode }
+      }
+      // #region agent log
+      fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run1',hypothesisId:'H4',location:'app/api/chat/route.js:POST:success',message:'Groq call succeeded',data:{requestId,attempt:i,mode:step.mode,contentLength:String(content).length,hasParsedObject:Boolean(parsed),chartType:validated.chartType},timestamp:Date.now()})}).catch(()=>{});
+      // #endregion
+      return json(validated, { requestId })
+    } catch (err) {
+      lastClassified = classifyAiError(err)
+      console.error(
+        `[${requestId}] Groq error (attempt ${i}, mode=${step.mode}):`,
+        { kind: lastClassified.kind, status: lastClassified.status, retryAfterMs: lastClassified.retryAfterMs, msg: String(lastClassified.message).slice(0, 240) }
+      )
+      // #region agent log
+      fetch('http://127.0.0.1:7304/ingest/47cec5f2-04af-4f3f-87cf-31962a9a38a7',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'18e5cd'},body:JSON.stringify({sessionId:'18e5cd',runId:'run1',hypothesisId:'H5',location:'app/api/chat/route.js:POST:catch',message:'Groq call failed',data:{requestId,attempt:i,mode:step.mode,kind:lastClassified.kind,status:lastClassified.status,retryAfterMs:lastClassified.retryAfterMs,msg:String(lastClassified.message).slice(0,240)},timestamp:Date.now()})}).catch(()=>{});
+      // #endregion
+
+      // Non-retryable: give up immediately with a useful message.
+      if (lastClassified.kind === 'auth' || lastClassified.kind === 'invalid' || lastClassified.kind === 'rpd') {
+        return json(
+          {
+            ...FALLBACK,
+            answer: userMessageForKind(lastClassified.kind, lastClassified.retryAfterMs),
+            errorKind: lastClassified.kind,
+            retryable: false
+          },
+          { requestId }
+        )
+      }
+
+      // For cumulative-rate-limit kinds we should wait the suggested
+      // retry-after (capped) before the next attempt. For payload/TPM-too-big,
+      // the next ladder step shrinks the request, no wait needed.
+      const isCumulativeRate =
+        lastClassified.kind === 'rpm' ||
+        lastClassified.kind === 'rph' ||
+        lastClassified.kind === 'server' ||
+        lastClassified.kind === 'timeout'
+      if (isCumulativeRate && i < ladder.length - 1) {
+        const baseWait = lastClassified.retryAfterMs || (1500 * Math.pow(2, attemptedSteps - 1))
+        const jitter = Math.floor(Math.random() * 400)
+        await sleep(Math.min(8000, baseWait + jitter))
+      }
+      // Otherwise loop continues with the next, smaller step.
     }
-    
-    if (msg.includes('timeout') || msg.includes('ETIMEDOUT')) {
-      return json({
-        ...FALLBACK,
-        answer: "The request timed out. Please try again."
-      }, { requestId })
-    }
-    
-    if (msg.includes('401') || msg.includes('authentication') || msg.includes('API key')) {
-      return json({
-        ...FALLBACK,
-        answer: "API authentication failed. Please check your configuration."
-      }, { requestId })
-    }
-    
-    if (msg.includes('500') || msg.includes('502') || msg.includes('503')) {
-      return json({
-        ...FALLBACK,
-        answer: "The AI service is temporarily unavailable. Please try again."
-      }, { requestId })
-    }
-    
-    // Default: never break the UI with non-JSON / non-2xx responses.
-    return json({ ...FALLBACK, answer: "The AI service had a hiccup. Please try again." }, { requestId })
   }
+
+  // Exhausted the ladder. Return a structured, actionable response so the
+  // client can show specific copy and (for transient kinds) auto-retry once.
+  const finalKind = lastClassified?.kind || 'other'
+  const retryAfterSecs = Math.max(1, Math.ceil((lastClassified?.retryAfterMs || 0) / 1000))
+  const transient = ['tpm', 'rpm', 'rph', 'server', 'timeout'].includes(finalKind)
+  return json(
+    {
+      ...FALLBACK,
+      answer: userMessageForKind(finalKind, lastClassified?.retryAfterMs || 0),
+      errorKind: finalKind,
+      retryAfter: lastClassified?.retryAfterMs ? retryAfterSecs : undefined,
+      retryable: transient
+    },
+    { requestId }
+  )
 }
 
 export async function GET() {
